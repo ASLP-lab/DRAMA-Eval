@@ -71,7 +71,7 @@ if __name__ == "__main__":
     p.add_argument("--concurrency", type=int, default=5)
     p.add_argument("--api_url", default="https://apim1.cheapapi.ai/v1/chat/completions")
     p.add_argument("--api_key", required=True)
-    p.add_argument("--model_name", default="gemini-3.7-flash")
+    p.add_argument("--model_name", default="gemini-3.8-flash")
     args = p.parse_args()
     
     prompt_path = Path("/PMAILAB/disk4/Drama-eval/evaluation/subjective/LLMv4/code/prompts/abtest_prompt_C.txt")
