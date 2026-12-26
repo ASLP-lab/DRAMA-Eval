@@ -1,74 +1,122 @@
-#!/bin/bash
-# 用法: bash run_eval_pipeline.sh <ModelName> <ModelAudioDir> <API_KEY>
-# 示例: bash run_eval_pipeline.sh SeedAudio /path/to/seedaudio_wavs sk-xxxxxx
+#!/usr/bin/env bash
+# Run one language at a time. The judges obtain Google Cloud credentials via ADC.
+set -euo pipefail
 
-MODEL_NAME=$1
-AUDIO_DIR=$2
-API_KEY=$3
+usage() {
+    cat <<'HELP'
+Usage: bash scripts/run_eval_pipeline.sh --model NAME --lang en|zh \
+       --audio-root DIR --turns FILE [--runs 1|2|3] [--skip-objective] [--no-b1 NAME] ...
 
-if [ -z "$MODEL_NAME" ] || [ -z "$AUDIO_DIR" ] || [ -z "$API_KEY" ]; then
-    echo "Usage: bash run_eval_pipeline.sh <ModelName> <ModelAudioDir> <API_KEY>"
-    exit 1
-fi
+DIR contains NAME/<utt>.wav for the selected language. FILE contains model turn
+timestamps in content[].audio_assets. Configure Vertex AI ADC before running.
+HELP
+}
 
-echo "==================================================="
-echo " 开始评测模型: $MODEL_NAME"
-echo "==================================================="
+fail() { printf 'Error: %s\n' "$1" >&2; exit 2; }
 
-# 基础路径配置
-BASE_DIR="$(pwd)"
-EN_JSONL="${BASE_DIR}/data/en/en-data.jsonl"
-ZH_JSONL="${BASE_DIR}/data/zh/zh-data.jsonl"
-GT_EN_AUDIO="${BASE_DIR}/data/en/audios"
-GT_ZH_AUDIO="${BASE_DIR}/data/zh/audios"
-
-for LANG in en zh; do
-    echo ">>> [1/2] 运行客观指标与时间戳对齐 ($LANG) ..."
-    OUT_DIR="${BASE_DIR}/results/objective/wer/${MODEL_NAME}/${LANG}"
-    SIM_OUT_DIR="${BASE_DIR}/results/objective/sim/${MODEL_NAME}/${LANG}"
-    mkdir -p $OUT_DIR $SIM_OUT_DIR
-    
-    BENCH_JSONL="${BASE_DIR}/data/${LANG}/${LANG}-data.jsonl"
-
-    # 生成 Manifest
-    python scripts/evaluation/objective/wer/build_test_audio_manifest.py \
-        --benchmark $BENCH_JSONL --audio-root $AUDIO_DIR --out-root $OUT_DIR --model $MODEL_NAME
-    
-    # 跑 WER 并生成含有 forced_alignment 时间戳的 results.jsonl
-    python scripts/evaluation/objective/wer/run_eval.py \
-        --manifest $OUT_DIR/$MODEL_NAME/manifest.jsonl \
-        --out $OUT_DIR/results.jsonl
-
-    # 跑 SIM (依赖 WER 产出的 forced_alignment)
-    python scripts/evaluation/objective/sim/run_main_sim.py \
-        --results $OUT_DIR/results.jsonl \
-        --out $SIM_OUT_DIR/main_sim.jsonl
-
-    echo ">>> [2/2] 运行主观指标 LLM-Judge ($LANG) ..."
-    GT_AUDIO="${BASE_DIR}/data/${LANG}/audios"
-    
-    LOC_OUT="${BASE_DIR}/results/lalm/local/${MODEL_NAME}/${LANG}/run_1.jsonl"
-    GLO_OUT="${BASE_DIR}/results/lalm/global/${MODEL_NAME}/${LANG}/run_1.jsonl"
-
-    # Local 评估：必须使用上一步产出的带有时间戳的 results.jsonl 
-    python scripts/evaluation/lalm/run_abtest_B.py \
-        --jsonl $OUT_DIR/results.jsonl \
-        --gt_jsonl $BENCH_JSONL \
-        --audio_dir_model $AUDIO_DIR \
-        --audio_dir_gt $GT_AUDIO \
-        --output $LOC_OUT --api_key $API_KEY
-
-    # Global 评估：直接读取原始剧本，无需单词级时间戳
-    python scripts/evaluation/lalm/run_abtest_C.py \
-        --jsonl $BENCH_JSONL \
-        --gt_jsonl $BENCH_JSONL \
-        --audio_dir_model $AUDIO_DIR \
-        --audio_dir_gt $GT_AUDIO \
-        --output $GLO_OUT --api_key $API_KEY
+model=''
+language=''
+audio_root=''
+turns=''
+runs=1
+skip_objective=0
+board_options=()
+while (( $# )); do
+    case "$1" in
+        --help|-h) usage; exit 0 ;;
+        --skip-objective) skip_objective=1; shift; continue ;;
+        --model|--lang|--audio-root|--turns|--runs|--no-b1)
+            (( $# >= 2 )) || fail "A value is required for $1"
+            case "$1" in
+                --model) model=$2 ;;
+                --lang) language=$2 ;;
+                --audio-root) audio_root=$2 ;;
+                --turns) turns=$2 ;;
+                --runs) runs=$2 ;;
+                --no-b1) board_options+=(--no-b1 "$2") ;;
+            esac
+            shift 2 ;;
+        *) usage >&2; fail "Use the named options above. Credentials are supplied by ADC." ;;
+    esac
 done
 
-# ================= 3. 更新榜单 =================
-echo ">>> [3/3] 汇总结果并更新 Leaderboard ..."
-python scripts/evaluation/generate_leaderboard.py
+[[ -n "$model" && "$model" != -* && "$model" != */* && "$model" != *\\* && "$model" != . && "$model" != .. ]] ||
+    fail "Provide a model directory name with --model"
+[[ "$language" == en || "$language" == zh ]] || fail "Select --lang en or --lang zh"
+[[ "$runs" =~ ^[123]$ ]] || fail "--runs must be 1, 2 or 3"
+[[ -n "$audio_root" && -d "$audio_root/$model" ]] || fail "Missing model directory under --audio-root"
+[[ -s "$turns" && -f "$turns" ]] || fail "Provide a nonempty model turn file with --turns"
 
-echo "评测完成！请查看 DRAMA-Eval/Leaderboard.md"
+# Resolve caller-relative inputs before changing to the repository root.
+audio_root=$(cd -- "$audio_root" && pwd -P)
+turns=$(cd -- "$(dirname -- "$turns")" && pwd -P)/$(basename -- "$turns")
+repo=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+cd -- "$repo"
+python_bin=${PYTHON:-python}
+gt="data/$language/$language-data.jsonl"
+gt_audio="data/$language/audios"
+audio_dir="$audio_root/$model"
+results=scripts/results
+eval_dir=scripts/evaluation
+[[ -s "$gt" && -d "$gt_audio" ]] || fail "Initialize the $language data first"
+
+# A WER log has token timestamps. Check the separate turn file before any paid calls.
+"$python_bin" - "$gt" "$turns" <<'PY'
+import sys
+sys.path.insert(0, "scripts/evaluation/lalm")
+from run_abtest_B import build_dual_ctx, read_index
+
+try:
+    script = read_index(sys.argv[1])
+    aligned = read_index(sys.argv[2])
+    for utt, row in aligned.items():
+        if utt not in script:
+            raise ValueError(f"scene {utt} is missing from the selected script")
+        try:
+            build_dual_ctx(row, script[utt], False)
+        except ValueError as exc:
+            raise ValueError(f"scene {utt}: {exc}") from None
+except (OSError, ValueError) as exc:
+    sys.exit(f"Invalid --turns input: {exc}")
+PY
+
+if (( ! skip_objective )); then
+    manifests="$results/manifests/$language"
+    wer="$results/objective/wer/$model/$language/results.jsonl"
+    sim="$results/objective/sim/$model/$language/main_sim.jsonl"
+    "$python_bin" "$eval_dir/objective/wer/build_test_audio_manifest.py" \
+        --benchmark "$gt" --audio-root "$audio_root" --model "$model" --out-root "$manifests"
+    manifest="$manifests/$model/manifest.jsonl"
+    [[ -s "$manifest" ]] || fail "No WAVs matched the selected language and model"
+    "$python_bin" "$eval_dir/objective/wer/run_eval.py" --manifest "$manifest" --out "$wer"
+    "$python_bin" "$eval_dir/objective/sim/run_main_sim.py" --results "$wer" --out "$sim"
+    # Some backends report per-scene errors while returning a successful process exit.
+    "$python_bin" - "$wer" "$sim" <<'PY'
+import json
+import sys
+
+for filename, field in zip(sys.argv[1:], ("wer_status", "main_sim_status")):
+    with open(filename, encoding="utf-8-sig") as source:
+        statuses = [json.loads(line).get(field) for line in source if line.strip()]
+    if not statuses or (field == "wer_status" and "ok" not in statuses) or all(s == "error" for s in statuses):
+        sys.exit(f"No usable results in {filename}. Inspect the objective evaluation logs.")
+    if "ok" not in statuses:
+        print(f"Warning: no scored scenes in {filename}. The metric will be unavailable.", file=sys.stderr)
+    if "error" in statuses:
+        print(f"Warning: {statuses.count('error')} errors in {filename}", file=sys.stderr)
+PY
+fi
+
+common=(--gt_jsonl "$gt" --audio_dir_model "$audio_dir" --audio_dir_gt "$gt_audio")
+for ((run=1; run<=runs; run++)); do
+    printf 'Evaluating %s (%s), run %d/%d\n' "$model" "$language" "$run" "$runs"
+    "$python_bin" "$eval_dir/lalm/run_abtest_B.py" "${common[@]}" \
+        --jsonl "$turns" --run_index "$run" \
+        --output "$results/lalm/local/$model/$language/run_${run}.jsonl"
+    "$python_bin" "$eval_dir/lalm/run_abtest_C.py" "${common[@]}" \
+        --run_index "$run" \
+        --output "$results/lalm/global/$model/$language/run_${run}.jsonl"
+done
+
+"$python_bin" "$eval_dir/generate_leaderboard.py" "${board_options[@]}" \
+    --audit-json scripts/Leaderboard.json
